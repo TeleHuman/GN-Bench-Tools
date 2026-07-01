@@ -17,10 +17,8 @@ from scipy.spatial.transform import Rotation as R
 from GN_Bench.core.registry import registry
 from GN_Bench.config import Config
 from GN_Bench.scene.gaussian_model import GaussianModel
-from GN_Bench.scene.cameras import MiniCam
-from GN_Bench.gaussian_renderer import render_or
-from GN_Bench.utils.graphics_utils import getProjectionMatrix
 from GN_Bench.arguments import PipelineParams
+from GN_Bench.render import render_bev_gsplat, render_camera_gsplat
 from GN_Bench.core.simulator import (
     Simulator,
     SensorSuite,
@@ -241,16 +239,17 @@ def load_occupancy_metadata(scene_dir: Path) -> dict:
         width_px, height_px = read_png_size(occ_png)
 
     min_x, min_y, min_z = map(float, occ.get("min"))
+    max_x, max_y, max_z = map(float, occ.get("max", (0.0, 0.0, 0.0)))
 
     gs_left = min_x
     gs_right = gs_left + width_px * scale
-    gs_top = occ.get("max", [0, 0, 0])[1]
+    gs_top = max_y
     gs_bottom = gs_top - height_px * scale
 
     lower_vals = occ.get("lower")
     upper_vals = occ.get("upper")
-    lower = list(map(float, lower_vals))
-    upper = list(map(float, upper_vals))
+    lower = list(map(float, lower_vals or [min_x, min_y, min_z]))
+    upper = list(map(float, upper_vals or [max_x, max_y, max_z]))
 
     return {
         "width": int(width_px),
@@ -261,7 +260,8 @@ def load_occupancy_metadata(scene_dir: Path) -> dict:
         "right": gs_right,
         "top": gs_top,
         "bottom": gs_bottom,
-        "lower_z": float(min_z),
+        "lower_z": float(lower[2]),
+        "upper_z": float(upper[2]),
         # pixel coordinate bounds
         "lower": lower,
         "upper": upper,
@@ -554,7 +554,6 @@ class GNBenchSim(Simulator):
         self.margins = [7, 6, 5, 4]
 
         # BEV and OCC map tracking
-        self.bev_path = None  # Path to BEV map file
         self.occ_map_original = None  # Original OCC map (grayscale)
         self.occ_map_with_trajectory = None  # OCC map with trajectory drawn
         self.bev_map_original = None  # Original BEV map (RGB)
@@ -595,6 +594,10 @@ class GNBenchSim(Simulator):
     def reconfigure(self, config: Config, actor_seq_dir="") -> None:
         scene_dir = Path(config.SCENE)
         ref_json = Path(config.REF_JSON)
+        trajectory_payload = self._load_trajectory_payload(
+            ref_json,
+            getattr(config, "TRAJECTORY_JSON", ""),
+        )
         self.actor_seq_dir = Path(actor_seq_dir) if actor_seq_dir else None
         self.actor_enabled = (
             self.actor_seq_dir is not None and self.actor_seq_dir.exists()
@@ -609,7 +612,7 @@ class GNBenchSim(Simulator):
 
         # 1. Load Metadata & Affine
         self.meta = load_occupancy_metadata(scene_dir)
-        points, pixels = self._load_raster_points(ref_json)
+        points, pixels = self._load_raster_points(trajectory_payload)
         self.path_length = self._compute_path_length(points)
         self.affine = derive_affine_transform(points, pixels, self.meta)
 
@@ -634,13 +637,6 @@ class GNBenchSim(Simulator):
         )
         self.gt_trajectory_pixels = list(pixels)
 
-        # 2.5. Record BEV path
-        bev_path = scene_dir / "bev_map.png"
-        if bev_path.exists():
-            self.bev_path = str(bev_path)
-        else:
-            self.bev_path = None
-
         # Load OCC map as RGB for drawing
         if occ_path.exists():
             self.occ_map_original = cv2.imread(str(occ_path))
@@ -654,23 +650,29 @@ class GNBenchSim(Simulator):
             self.occ_map_original = None
             self.occ_map_with_trajectory = None
 
-        if bev_path.exists():
-            self.bev_map_original = cv2.imread(str(bev_path))
-            self.bev_map_with_trajectory = self.draw_gt_on_map(
-                self.bev_map_original.copy(), pixels, path_color=(0, 0, 0)
-            )
-        else:
-            self.bev_map_original = None
-            self.bev_map_with_trajectory = None
-
         # 3. Load Gaussian Model
         ply_path = scene_dir / "3dgs_compressed.ply"
         self.gaussians = GaussianModel(sh_degree=3)
         self.gaussians.load_ply(str(ply_path))
         self.scene_rest_dim = int(self.gaussians.get_features_rest.shape[1])
 
+        self.bev_map_original = render_bev_gsplat(
+            self.gaussians,
+            self.meta,
+            self.map_width,
+            self.map_height,
+            self.bg_color,
+            self.device,
+        )
+        if self.bev_map_original is not None:
+            self.bev_map_with_trajectory = self.draw_gt_on_map(
+                self.bev_map_original.copy(), pixels, path_color=(0, 0, 0)
+            )
+        else:
+            self.bev_map_with_trajectory = None
+
         # 4. Reset Agent to origin or config start
-        self._load_initial_state(ref_json)
+        self._load_initial_state(trajectory_payload)
 
         # 5. Load Actor
         self.actor_runtime = None
@@ -763,10 +765,14 @@ class GNBenchSim(Simulator):
             if camera_distance >= max_camera_distance - EPS:
                 break
 
-    def _load_initial_state(self, json_path):
-        with json_path.open("r") as fh:
-            payload = json.load(fh)
+    def _load_trajectory_payload(self, json_path, trajectory_json=""):
+        if trajectory_json:
+            return json.loads(trajectory_json)
 
+        with json_path.open("r") as fh:
+            return json.load(fh)
+
+    def _load_initial_state(self, payload):
         self.agent_state.position = np.array(
             [
                 payload["start"]["world"]["x"],
@@ -783,10 +789,8 @@ class GNBenchSim(Simulator):
             [[p["x"], p["y"]] for p in payload["path"]["raster_world"]]
         )
 
-    def _load_raster_points(self, json_path):
+    def _load_raster_points(self, payload):
         """Helper to load points for affine calc (copied logic from main)"""
-        with json_path.open("r") as fh:
-            payload = json.load(fh)
         path_data = payload.get("path", {})
         rw = path_data.get("raster_world", [])
         rp = path_data.get("raster_pixel", [])
@@ -971,58 +975,27 @@ class GNBenchSim(Simulator):
                 fovy = math.radians(fov)
                 fovx = 2.0 * math.atan(math.tan(fovy * 0.5) * (width / height))
 
-                up = np.array([0.0, 0.0, 1.0], dtype=np.float32)
-
-                view_mat = build_look_at_matrix(gs_pos, gs_target, up)
-
-                world_view_transform = (
-                    torch.from_numpy(view_mat).transpose(0, 1).to(self.device)
-                )
-                projection_matrix = (
-                    getProjectionMatrix(znear=0.01, zfar=100.0, fovX=fovx, fovY=fovy)
-                    .transpose(0, 1)
-                    .to(self.device)
-                )
-                full_proj_transform = (
-                    world_view_transform.unsqueeze(0) @ projection_matrix.unsqueeze(0)
-                ).squeeze(0)
-
-                cam = MiniCam(
-                    width,
-                    height,
-                    fovy,
-                    fovx,
-                    0.01,
-                    100.0,
-                    world_view_transform,
-                    full_proj_transform,
-                )
-
                 with torch.no_grad():
-                    out = render_or(
-                        cam, render_gaussians, self.pipeline_args, self.bg_color
+                    rgb, depth = render_camera_gsplat(
+                        render_gaussians,
+                        gs_pos,
+                        gs_target,
+                        int(width),
+                        int(height),
+                        fovy,
+                        fovx,
+                        self.bg_color,
+                        self.device,
+                        render_depth=isinstance(sensor, GNBenchSimDepthSensor),
                     )
 
                 if isinstance(sensor, GNBenchSimRGBSensor):
-                    rgb = out["render"].detach().cpu().numpy()
-                    rgb = np.transpose(rgb, (1, 2, 0))
                     rgb = np.clip(rgb, 0.0, 1.0) * 255.0
                     obs[sensor_uuid] = rgb.astype(np.uint8)
                 else:
-                    depth = out["depth"].detach().float().cpu().numpy()
-                    if depth.ndim == 3 and depth.shape[0] == 1:
-                        depth = depth[0]
-                    elif depth.ndim == 3 and depth.shape[-1] == 1:
-                        depth = depth[..., 0]
-
-                    # The differentiable rasterizer returns inverse depth.
-                    # Convert to metric depth to match VLN-CE depth semantics.
                     depth = np.asarray(depth, dtype=np.float32)
-                    valid_inv = depth > 1e-6
-                    metric_depth = np.empty_like(depth, dtype=np.float32)
-                    metric_depth[valid_inv] = 1.0 / depth[valid_inv]
-                    metric_depth[~valid_inv] = np.finfo(np.float32).max
-                    depth = metric_depth
+                    valid_depth = depth > 1e-6
+                    depth = np.where(valid_depth, depth, np.finfo(np.float32).max)
 
                     min_depth = float(getattr(sensor.config, "MIN_DEPTH", 0.0))
                     max_depth = float(getattr(sensor.config, "MAX_DEPTH", 1.0))
@@ -1062,6 +1035,11 @@ class GNBenchSim(Simulator):
 
     def close(self):
         pass
+
+    def get_bev_map(self) -> Optional[np.ndarray]:
+        if self.bev_map_original is None:
+            return None
+        return self.bev_map_original.copy()
 
     def get_occ_map_with_trajectory(
         self, pos_color: Tuple[int, int, int] = (255, 0, 0)

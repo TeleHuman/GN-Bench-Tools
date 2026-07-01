@@ -32,7 +32,7 @@ class DaggerNavigationOracleMixin:
 
     def _rollout_actions_valid(self, sim, actions):
         action_img = sim.get_occ_map_with_actions(actions, traj_color=(255, 165, 0))
-        self.save_image(action_img, "action")
+        self.save_image(action_img, "trajectory_vis/action_rollout")
 
         if not actions or len(actions) != NUM_ACTIONS:
             return False, "invalid_actions_len"
@@ -226,7 +226,7 @@ class DaggerNavigationOracleMixin:
             pixel_img = sim.get_occ_map_with_pixels(
                 waypoints_px, path_color=(255, 0, 255)
             )
-            self.save_image(pixel_img, "pixel")
+            self.save_image(pixel_img, "prediction_vis/pixel_waypoints")
 
         for idx, (p_start, p_end) in enumerate(zip(waypoints_px, waypoints_px[1:])):
             is_clear = self._segment_is_clear(grid, map_w, map_h, p_start, p_end, sim)
@@ -429,9 +429,22 @@ class DaggerNavigationOracleMixin:
 
         try:
             with open(self.sample_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                f.write(json.dumps(self._json_safe(payload), ensure_ascii=False) + "\n")
         except Exception as e:
             print(f"Failed to write sample log: {e}")
+
+    def _json_safe(self, value):
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, dict):
+            return {str(k): self._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._json_safe(v) for v in value]
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if hasattr(value, "mode") and hasattr(value, "size"):
+            return f"<in_memory_image mode={value.mode} size={value.size}>"
+        return str(value)
 
     def _handle_goal_zone_exit(self, sim, actions, pixels, context):
         """
@@ -621,7 +634,7 @@ class DaggerNavigationOracleMixin:
         astar_img = sim.get_occ_map_with_pixels(
             final_waypoints, path_color=(138, 43, 226)
         )
-        self.save_image(astar_img, "astar")
+        self.save_image(astar_img, "oracle_vis/astar_waypoints")
 
         # 7. Tokenization
         occ_w, occ_h = int(sim.map_width), int(sim.map_height)
@@ -705,7 +718,7 @@ class DaggerNavigationOracleMixin:
 
         # Save MPC rollout visualization whenever oracle actions are built.
         mpc_img = sim.get_occ_map_with_actions(final_actions)
-        self.save_image(mpc_img, "mpc")
+        self.save_image(mpc_img, "oracle_vis/mpc_action_rollout")
 
         return final_actions, "ok_mpc"
 

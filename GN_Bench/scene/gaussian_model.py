@@ -12,14 +12,42 @@ import json
 from GN_Bench.utils.system_utils import mkdir_p
 from plyfile import PlyData, PlyElement
 from GN_Bench.utils.sh_utils import RGB2SH
-from simple_knn._C import distCUDA2
 from GN_Bench.utils.graphics_utils import BasicPointCloud
 from GN_Bench.utils.general_utils import strip_symmetric, build_scaling_rotation
 
-try:
-    from diff_gaussian_rasterization import SparseGaussianAdam
-except:
-    pass
+
+def nearest_neighbor_dist2(points: np.ndarray, device: torch.device) -> torch.Tensor:
+    points_np = np.asarray(points, dtype=np.float32)
+    num_points = points_np.shape[0]
+    if num_points == 0:
+        return torch.empty(0, dtype=torch.float32, device=device)
+    if num_points == 1:
+        return torch.zeros(1, dtype=torch.float32, device=device)
+
+    try:
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(points_np)
+        try:
+            distances, _ = tree.query(points_np, k=2, workers=-1)
+        except TypeError:
+            distances, _ = tree.query(points_np, k=2)
+        dist2 = np.square(distances[:, 1]).astype(np.float32)
+        return torch.from_numpy(dist2).to(device=device)
+    except Exception:
+        points_t = torch.from_numpy(points_np).to(device=device)
+        dist2 = torch.empty(num_points, dtype=torch.float32, device=device)
+        chunk_size = 4096
+        for start in range(0, num_points, chunk_size):
+            end = min(start + chunk_size, num_points)
+            chunk = points_t[start:end]
+            chunk_dist2 = torch.sum(
+                (chunk[:, None, :] - points_t[None, :, :]) ** 2, dim=-1
+            )
+            diag_idx = torch.arange(end - start, device=device)
+            chunk_dist2[diag_idx, start + diag_idx] = float("inf")
+            dist2[start:end] = torch.min(chunk_dist2, dim=1).values
+        return dist2
 
 
 class GaussianModel:
@@ -160,7 +188,7 @@ class GaussianModel:
         print("Number of points at initialisation : ", fused_point_cloud.shape[0])
 
         dist2 = torch.clamp_min(
-            distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()),
+            nearest_neighbor_dist2(np.asarray(pcd.points), fused_point_cloud.device),
             0.0000001,
         )
         scales = torch.log(torch.sqrt(dist2))[..., None].repeat(1, 3)
@@ -233,11 +261,7 @@ class GaussianModel:
         if self.optimizer_type == "default":
             self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
         elif self.optimizer_type == "sparse_adam":
-            try:
-                self.optimizer = SparseGaussianAdam(l, lr=0.0, eps=1e-15)
-            except:
-                # A special version of the rasterizer is required to enable sparse adam
-                self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+            self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
 
         self.exposure_optimizer = torch.optim.Adam([self._exposure])
 

@@ -1,3 +1,4 @@
+import json
 from typing import Any, List, Optional, Tuple
 
 import attr
@@ -43,6 +44,12 @@ def merge_sim_episode_config(sim_config: Config, episode: Episode) -> Any:
     sim_config.defrost()
     sim_config.SCENE = episode.scene_id
     sim_config.REF_JSON = episode.ref_json
+    trajectory_data = getattr(episode, "trajectory_data", None)
+    sim_config.TRAJECTORY_JSON = (
+        json.dumps(trajectory_data, ensure_ascii=False, separators=(",", ":"))
+        if trajectory_data is not None
+        else ""
+    )
     sim_config.freeze()
     if episode.start_position is not None and episode.start_rotation is not None:
         agent_name = sim_config.AGENTS[sim_config.DEFAULT_AGENT_ID]

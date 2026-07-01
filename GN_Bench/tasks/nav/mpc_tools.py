@@ -20,8 +20,13 @@ import math
 import numpy as np
 
 __all__ = [
-    "STOP", "FWD", "LEFT", "RIGHT",
-    "wrap_pi", "deg2rad", "rad2deg",
+    "STOP",
+    "FWD",
+    "LEFT",
+    "RIGHT",
+    "wrap_pi",
+    "deg2rad",
+    "rad2deg",
     "smooth_polyline",
     "Polyline2D",
     "plan_actions_beam_mpc",
@@ -48,6 +53,7 @@ def rad2deg(r: float) -> float:
 
 # ========= smoothing =========
 
+
 def _kernel(win: int, kind: str = "tri") -> np.ndarray:
     if win < 1 or win % 2 != 1:
         raise ValueError("win must be odd and >= 1")
@@ -58,7 +64,9 @@ def _kernel(win: int, kind: str = "tri") -> np.ndarray:
         k = np.ones(win, dtype=np.float64)
     elif kind == "tri":
         mid = win // 2
-        k = np.concatenate([np.arange(1, mid + 2), np.arange(mid, 0, -1)]).astype(np.float64)
+        k = np.concatenate([np.arange(1, mid + 2), np.arange(mid, 0, -1)]).astype(
+            np.float64
+        )
     elif kind == "gauss":
         sigma = win / 6.0
         x = np.arange(win) - win // 2
@@ -131,7 +139,9 @@ def _smooth_polyline_vel(pts: np.ndarray, win: int, kind: str) -> np.ndarray:
     return out
 
 
-def smooth_polyline(pts: np.ndarray, mode: str = "vel", win: int = 9, kind: str = "tri") -> np.ndarray:
+def smooth_polyline(
+    pts: np.ndarray, mode: str = "vel", win: int = 9, kind: str = "tri"
+) -> np.ndarray:
     """
     pts: (N,2)
     mode: "none" | "pos" | "vel"
@@ -152,10 +162,12 @@ def smooth_polyline(pts: np.ndarray, mode: str = "vel", win: int = 9, kind: str 
 
 # ========= geometry =========
 
+
 class Polyline2D:
     """
     2D polyline with arc-length parameterization and projection.
     """
+
     def __init__(self, pts_xy: np.ndarray):
         pts_xy = np.asarray(pts_xy, dtype=np.float64)
         if pts_xy.ndim != 2 or pts_xy.shape[1] != 2 or len(pts_xy) < 2:
@@ -210,8 +222,10 @@ class Polyline2D:
 
 # ========= MPC =========
 
-def _simulate_step(x: float, y: float, th: float, a: int,
-                   step_m: float, turn_rad: float) -> Tuple[float, float, float]:
+
+def _simulate_step(
+    x: float, y: float, th: float, a: int, step_m: float, turn_rad: float
+) -> Tuple[float, float, float]:
     if a == LEFT:
         th = wrap_pi(th + turn_rad)
     elif a == RIGHT:
@@ -245,9 +259,15 @@ def _turn_streak(seq: List[int]) -> int:
     return k
 
 
-def _heur_steps_and_turns(nx: float, ny: float, nth: float,
-                          gx: float, gy: float,
-                          step_m: float, turn_rad: float) -> Tuple[float, float, float]:
+def _heur_steps_and_turns(
+    nx: float,
+    ny: float,
+    nth: float,
+    gx: float,
+    gy: float,
+    step_m: float,
+    turn_rad: float,
+) -> Tuple[float, float, float]:
     dx = gx - nx
     dy = gy - ny
     dist = math.hypot(dx, dy)
@@ -265,13 +285,15 @@ def _strip_stop(actions: List[int]) -> List[int]:
     if not actions:
         return []
     if STOP in actions:
-        actions = actions[:actions.index(STOP)]
+        actions = actions[: actions.index(STOP)]
     return [int(a) for a in actions if int(a) != STOP]
 
 
 def plan_actions_beam_mpc(
     poly: Polyline2D,
-    x0: float, y0: float, th0: float,
+    x0: float,
+    y0: float,
+    th0: float,
     lookahead_m: float = 5.0,
     horizon: int = 32,
     beam: int = 300,
@@ -281,7 +303,6 @@ def plan_actions_beam_mpc(
     max_steps: int = 800,
     relocalize: bool = False,
     relocalize_thresh: float = 0.35,
-
     # stage weights (defaults = your script defaults)
     w_step: float = 1.0,
     w_turn: float = 0.5,
@@ -293,7 +314,6 @@ def plan_actions_beam_mpc(
     w_terminal: float = 120.0,
     w_progress: float = 2.0,
     w_back: float = 20.0,
-
     # pruning / anti-dither
     w_goal_heur: float = 1.5,
     w_spin: float = 10.0,
@@ -301,11 +321,9 @@ def plan_actions_beam_mpc(
     commit: int = 2,
     stall_steps: int = 20,
     stall_ds_eps: float = 1e-3,
-
     # endgame
     endgame_dist: float = 0.0,
     endgame_turn_tol_deg: float = 7.5,
-
     # STOP modeling
     w_stop_good: float = -80.0,
     w_stop_bad: float = 300.0,
@@ -349,7 +367,9 @@ def plan_actions_beam_mpc(
         gx, gy = float(gpt[0]), float(gpt[1])
 
         # ----- beam search over horizon -----
-        beam_nodes: List[_Node] = [_Node(g=0.0, f=0.0, x=x, y=y, th=th, s=s, actions=[])]
+        beam_nodes: List[_Node] = [
+            _Node(g=0.0, f=0.0, x=x, y=y, th=th, s=s, actions=[])
+        ]
         for _depth in range(int(horizon)):
             cand: List[_Node] = []
             for node in beam_nodes:
@@ -357,13 +377,19 @@ def plan_actions_beam_mpc(
                     cand.append(node)
                     continue
 
-                _, dang_node, _ = _heur_steps_and_turns(node.x, node.y, node.th, gx, gy, step_m, turn_rad)
+                _, dang_node, _ = _heur_steps_and_turns(
+                    node.x, node.y, node.th, gx, gy, step_m, turn_rad
+                )
                 need_turns = int(math.ceil(dang_node / max(turn_rad, 1e-9)))
                 turns_done = _turn_streak(node.actions)
 
                 for a in (FWD, LEFT, RIGHT, STOP):
-                    nx, ny, nth = _simulate_step(node.x, node.y, node.th, a, step_m, turn_rad)
-                    _proj, ns, dperp = poly.project(np.array([nx, ny], dtype=np.float64))
+                    nx, ny, nth = _simulate_step(
+                        node.x, node.y, node.th, a, step_m, turn_rad
+                    )
+                    _proj, ns, dperp = poly.project(
+                        np.array([nx, ny], dtype=np.float64)
+                    )
 
                     th_goal = math.atan2(gy - ny, gx - nx)
                     dth_goal = wrap_pi(nth - th_goal)
@@ -374,7 +400,7 @@ def plan_actions_beam_mpc(
                     c = 0.0
                     if a == STOP:
                         d_end = math.hypot(nx - ex, ny - ey)
-                        c += (w_stop_good if d_end <= goal_stop_m else w_stop_bad)
+                        c += w_stop_good if d_end <= goal_stop_m else w_stop_bad
                     else:
                         c += w_step
                         if a in (LEFT, RIGHT):
@@ -394,25 +420,37 @@ def plan_actions_beam_mpc(
 
                         if node.actions:
                             last = node.actions[-1]
-                            if (last == LEFT and a == RIGHT) or (last == RIGHT and a == LEFT):
+                            if (last == LEFT and a == RIGHT) or (
+                                last == RIGHT and a == LEFT
+                            ):
                                 c += w_switch
 
                         if a in (LEFT, RIGHT):
                             turns_after = turns_done + 1
-                            free_allow = turns_done + need_turns + int(max(0, turn_slack))
+                            free_allow = (
+                                turns_done + need_turns + int(max(0, turn_slack))
+                            )
                             excess = max(0, turns_after - free_allow)
                             if excess > 0:
                                 c += w_spin * float(excess)
 
                     g_new = node.g + c
-                    _dist, _dang, h = _heur_steps_and_turns(nx, ny, nth, gx, gy, step_m, turn_rad)
+                    _dist, _dang, h = _heur_steps_and_turns(
+                        nx, ny, nth, gx, gy, step_m, turn_rad
+                    )
                     f_new = g_new if a == STOP else (g_new + w_goal_heur * h)
 
-                    cand.append(_Node(
-                        g=float(g_new), f=float(f_new),
-                        x=float(nx), y=float(ny), th=float(nth), s=float(ns),
-                        actions=node.actions + [int(a)],
-                    ))
+                    cand.append(
+                        _Node(
+                            g=float(g_new),
+                            f=float(f_new),
+                            x=float(nx),
+                            y=float(ny),
+                            th=float(nth),
+                            s=float(ns),
+                            actions=node.actions + [int(a)],
+                        )
+                    )
 
             cand.sort(key=lambda n: n.f)
             beam_nodes = cand[: int(beam)]
@@ -427,7 +465,9 @@ def plan_actions_beam_mpc(
             extra = 0.0
             if prev_turn is not None and node.actions:
                 first = node.actions[0]
-                if (prev_turn == LEFT and first == RIGHT) or (prev_turn == RIGHT and first == LEFT):
+                if (prev_turn == LEFT and first == RIGHT) or (
+                    prev_turn == RIGHT and first == LEFT
+                ):
                     extra += w_switch
 
             total = node.g + term + extra
@@ -457,7 +497,9 @@ def plan_actions_beam_mpc(
                 prev_turn = a0
 
             if relocalize:
-                proj_exec, s_exec, d_exec = poly.project(np.array([x, y], dtype=np.float64))
+                proj_exec, s_exec, d_exec = poly.project(
+                    np.array([x, y], dtype=np.float64)
+                )
                 s = float(s_exec)
                 if float(d_exec) <= float(relocalize_thresh):
                     x, y = float(proj_exec[0]), float(proj_exec[1])
@@ -512,7 +554,9 @@ def plan_actions_beam_mpc(
             x, y, th = _simulate_step(x, y, th, a0, step_m, turn_rad)
 
             if relocalize:
-                proj_exec, s_exec, d_exec = poly.project(np.array([x, y], dtype=np.float64))
+                proj_exec, s_exec, d_exec = poly.project(
+                    np.array([x, y], dtype=np.float64)
+                )
                 if float(d_exec) <= float(relocalize_thresh):
                     x, y = float(proj_exec[0]), float(proj_exec[1])
 
