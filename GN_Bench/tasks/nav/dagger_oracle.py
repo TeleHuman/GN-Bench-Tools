@@ -11,8 +11,16 @@ from GN_Bench.sims.GN_Bench_simulator.actions import GNBenchSimActions
 from GN_Bench.tasks.nav.mpc_tools import (
     Polyline2D,
     plan_actions_beam_mpc,
-    smooth_polyline,
     wrap_pi,
+)
+from GN_Bench.tasks.nav.oracle_trajectory import (
+    DEFAULT_DAGGER_FUTURE_ACTIONS,
+    DEFAULT_DAGGER_RESAMPLE_STEP_M,
+    DEFAULT_DAGGER_STOP_RADIUS_M,
+    SmoothedAStarTrajectory,
+    TrajectoryPlanningError,
+    build_smoothed_astar_trajectory,
+    deduplicate_path_positions,
 )
 
 ACTION_STOP = int(GNBenchSimActions.STOP)
@@ -20,6 +28,8 @@ ACTION_MOVE_FORWARD = int(GNBenchSimActions.MOVE_FORWARD)
 ACTION_TURN_LEFT = int(GNBenchSimActions.TURN_LEFT)
 ACTION_TURN_RIGHT = int(GNBenchSimActions.TURN_RIGHT)
 NUM_ACTIONS = 6
+NUM_PIXEL_FUTURE_POINTS = 12
+MPC_GOAL_STOP_M = 0.15
 
 
 class DaggerNavigationOracleMixin:
@@ -482,12 +492,16 @@ class DaggerNavigationOracleMixin:
         # 1. Plan Actions
         gt_actions = None
         act_reason = "cache_miss"
+        trajectory = None
         if oracle_cache is not None:
             gt_actions = oracle_cache.get("gt_actions")
             act_reason = oracle_cache.get("actions_reason", act_reason)
+            trajectory = oracle_cache.get("trajectory")
 
         if gt_actions is None:
-            gt_actions, act_reason = self._build_gt_actions6(sim, goal_position)
+            gt_actions, act_reason = self._build_gt_actions6(
+                sim, goal_position, trajectory=trajectory
+            )
 
         if gt_actions is None:
             return None, {}, None
@@ -505,7 +519,7 @@ class DaggerNavigationOracleMixin:
 
             if gt_pixel_str is None:
                 gt_pixel_str, pix_reason = self._build_gt_pixel_tokstr_13(
-                    sim, goal_position
+                    sim, goal_position, trajectory=trajectory
                 )
 
             reason["pixel"] = pix_reason
@@ -586,59 +600,65 @@ class DaggerNavigationOracleMixin:
             parts.append(f"[{self._tok(xi)},{self._tok(yi)}]")
         return "[" + ",".join(parts) + "]"
 
-    def _build_gt_pixel_tokstr_13(self, sim, goal_position):
-        """
-        Generates the ground truth pixel string (1 current + 12 future waypoints).
-        Strategy: Plan full path -> Slice 60 steps -> Pad to 60 -> Sample 12 -> Tokenize.
-        """
-        # 1. Validation
+    def _build_reference_trajectory(self, sim, goal_position):
+        agent_state = sim.get_agent_state()
+        return build_smoothed_astar_trajectory(
+            sim=sim,
+            start_position=agent_state.position,
+            start_rotation=agent_state.rotation,
+            goal_position=goal_position,
+            horizon=DEFAULT_DAGGER_FUTURE_ACTIONS,
+            step_m=DEFAULT_DAGGER_RESAMPLE_STEP_M,
+            stop_radius_m=float(
+                getattr(self, "dagger_stop_radius", DEFAULT_DAGGER_STOP_RADIUS_M)
+            ),
+            stop_aware=True,
+        )
+
+    def _build_gt_pixel_tokstr_13(
+        self,
+        sim,
+        goal_position,
+        trajectory: SmoothedAStarTrajectory | None = None,
+    ):
+        """Build one current and 12 future pixels from the shared trajectory."""
+
         if goal_position is None or len(goal_position) < 2:
             return None, "missing_goal_position"
+        if trajectory is None:
+            try:
+                trajectory = self._build_reference_trajectory(sim, goal_position)
+            except TrajectoryPlanningError as exc:
+                return None, f"gt_{exc.reason}"
 
-        # 2. Path Planning (A*)
-        agent_state = sim.get_agent_state()
-        pos_xy = np.array(agent_state.position[:2], dtype=np.float32)
-        goal_xy = np.array(goal_position[:2], dtype=np.float32)
+        if not trajectory.positions:
+            return None, "empty_reference_trajectory"
 
-        try:
-            dense_path = self._plan_dense_path_pixels(sim, pos_xy, goal_xy)
-        except Exception as e:
-            return None, f"gt_astar_failed:{e}"
-
-        if len(dense_path) == 0:
-            return None, "empty_dense_path"
-
-        # 3. Windowing & Sampling Configuration
-        LOOKAHEAD_STEPS = 60
-        NUM_SAMPLES = 12
-
-        current_px = dense_path[0]
-        future_window = dense_path[1 : 1 + LOOKAHEAD_STEPS]
-
-        if not future_window:
-            future_window = [current_px]
-
-        # 4. Padding (Extension Strategy)
-
-        needed_pad = LOOKAHEAD_STEPS - len(future_window)
-        if needed_pad > 0:
-            future_window.extend([future_window[-1]] * needed_pad)
-
-        # 5. Downsampling
-        indices = np.linspace(0, LOOKAHEAD_STEPS - 1, NUM_SAMPLES)
-        sampled_pts = [future_window[int(np.round(i))] for i in indices]
-
-        # 6. Final Assembly (1 + 12 = 13 points)
-        final_waypoints = [current_px] + sampled_pts
+        future_positions = trajectory.positions[1:] or trajectory.positions[:1]
+        indices = np.linspace(
+            0,
+            len(future_positions) - 1,
+            NUM_PIXEL_FUTURE_POINTS,
+        )
+        sampled_positions = [
+            future_positions[int(np.round(index))] for index in indices
+        ]
+        final_positions = [trajectory.positions[0], *sampled_positions]
+        final_waypoints = [
+            tuple(map(int, sim.transform_from_world_to_pixel(position)))
+            for position in final_positions
+        ]
 
         astar_img = sim.get_occ_map_with_pixels(
             final_waypoints, path_color=(138, 43, 226)
         )
         self.save_image(astar_img, "oracle_vis/astar_waypoints")
 
-        # 7. Tokenization
         occ_w, occ_h = int(sim.map_width), int(sim.map_height)
-        return self._pixel_tokstr_from_pixels(final_waypoints, occ_w, occ_h), "ok"
+        return (
+            self._pixel_tokstr_from_pixels(final_waypoints, occ_w, occ_h),
+            trajectory.reason,
+        )
 
     def _pixel_tokstr_from_pixels(self, waypoints_px, occ_w, occ_h):
         tokens = []
@@ -651,12 +671,17 @@ class DaggerNavigationOracleMixin:
     def _tok(n):
         return f"<{int(n)}>"
 
-    def _build_gt_actions6(self, sim, goal_position):
+    def _build_gt_actions6(
+        self,
+        sim,
+        goal_position,
+        trajectory: SmoothedAStarTrajectory | None = None,
+    ):
         """
         Orchestrates the Oracle action generation pipeline:
         1. Validation & State Extraction
-        2. A* Path Planning (Pixel Space)
-        3. Path Smoothing (World Space)
+        2. Shared A* Reference Trajectory
+        3. MPC Reference Polyline
         4. MPC Trajectory Generation
         5. Kinematic Simulation -> Discrete Actions
         """
@@ -671,37 +696,28 @@ class DaggerNavigationOracleMixin:
         # 2. State Extraction
         agent_state = sim.get_agent_state()
         pos_xy = np.array(agent_state.position[:2], dtype=np.float32)
-        goal_xy = np.array(goal_position[:2], dtype=np.float32)
-
-        # Trivial success case
-        if float(np.linalg.norm(goal_xy - pos_xy)) <= 1.0:
-            return [ACTION_STOP] * NUM_ACTIONS, "ok_within_1m"
 
         # Calculate current Yaw
         rot = R.from_quat(agent_state.rotation)
         fwd_vec = rot.apply(np.array([1.0, 0.0, 0.0], dtype=np.float32))
         curr_yaw = math.atan2(fwd_vec[1], fwd_vec[0])
 
-        # 3. Path Planning (A* -> Dense Pixels)
-        try:
-            dense_path_px = self._plan_dense_path_pixels(sim, pos_xy, goal_xy)
-        except Exception as e:
-            return None, f"gt_astar_failed:{e}"
+        if trajectory is None:
+            try:
+                trajectory = self._build_reference_trajectory(sim, goal_position)
+            except TrajectoryPlanningError as exc:
+                if exc.reason == "astar_empty_path":
+                    return [ACTION_STOP] * NUM_ACTIONS, "ok_no_path_or_already_there"
+                return None, f"gt_{exc.reason}"
 
-        if not dense_path_px or len(dense_path_px) <= 1:
-            return [ACTION_STOP] * NUM_ACTIONS, "ok_no_path_or_already_there"
+        reference_positions = deduplicate_path_positions(trajectory.positions)
+        if len(reference_positions) < 2:
+            return [ACTION_STOP] * NUM_ACTIONS, trajectory.reason
 
-        # 4. Path Processing (Pixel -> World -> Smooth)
-        # Convert pixels to world coordinates
-        world_pts = [sim.transform_from_pixel_to_world(px)[:2] for px in dense_path_px]
-        pts_array = np.array(world_pts, dtype=np.float64)
-
-        if pts_array.shape[0] < 2:
-            return [ACTION_STOP] * NUM_ACTIONS, "ok_path_too_short"
-
-        # Smooth the path for the controller
-        pts_smoothed = smooth_polyline(pts_array, mode="vel", win=9, kind="tri")
-        poly = Polyline2D(pts_smoothed)
+        reference_xy = np.asarray(
+            [position[:2] for position in reference_positions], dtype=np.float64
+        )
+        poly = Polyline2D(reference_xy)
 
         # 5. MPC Control
         mpc_actions = self._run_mpc_solver(
@@ -713,14 +729,21 @@ class DaggerNavigationOracleMixin:
 
         # 6. Kinematic Simulation (MPC -> Gym Actions)
         final_actions = self._simulate_mpc_kinematics(
-            sim, mpc_actions, pos_xy, curr_yaw, goal_xy
+            sim,
+            mpc_actions,
+            pos_xy,
+            curr_yaw,
+            reference_xy[-1],
         )
 
         # Save MPC rollout visualization whenever oracle actions are built.
         mpc_img = sim.get_occ_map_with_actions(final_actions)
         self.save_image(mpc_img, "oracle_vis/mpc_action_rollout")
 
-        return final_actions, "ok_mpc"
+        trajectory_reason = trajectory.reason
+        if trajectory_reason.startswith("ok_"):
+            trajectory_reason = trajectory_reason[3:]
+        return final_actions, f"ok_mpc_from_{trajectory_reason}"
 
     def _save_oracle_debug_images(self, sim, goal_position):
         """Best-effort dump of oracle MPC/A* visualizations for every step."""
@@ -729,13 +752,31 @@ class DaggerNavigationOracleMixin:
             "actions_reason": "missing_goal_position",
             "gt_pixel_str": None,
             "pixel_reason": "missing_goal_position",
+            "trajectory": None,
         }
 
         if goal_position is None or len(goal_position) < 2:
             return cache
 
         try:
-            gt_actions, actions_reason = self._build_gt_actions6(sim, goal_position)
+            trajectory = self._build_reference_trajectory(sim, goal_position)
+            cache["trajectory"] = trajectory
+        except TrajectoryPlanningError as exc:
+            reason = f"gt_{exc.reason}"
+            cache["actions_reason"] = reason
+            cache["pixel_reason"] = reason
+            return cache
+        except Exception as exc:
+            reason = f"debug_save_failed:{exc}"
+            cache["actions_reason"] = reason
+            cache["pixel_reason"] = reason
+            print(f"Warning: failed to build oracle trajectory: {exc}")
+            return cache
+
+        try:
+            gt_actions, actions_reason = self._build_gt_actions6(
+                sim, goal_position, trajectory=trajectory
+            )
             cache["gt_actions"] = gt_actions
             cache["actions_reason"] = actions_reason
         except Exception as e:
@@ -744,7 +785,7 @@ class DaggerNavigationOracleMixin:
 
         try:
             gt_pixel_str, pixel_reason = self._build_gt_pixel_tokstr_13(
-                sim, goal_position
+                sim, goal_position, trajectory=trajectory
             )
             cache["gt_pixel_str"] = gt_pixel_str
             cache["pixel_reason"] = pixel_reason
@@ -768,7 +809,7 @@ class DaggerNavigationOracleMixin:
             beam=300,
             step_m=float(sim.config.FORWARD_STEP_SIZE),
             turn_deg=float(sim.config.TURN_ANGLE),
-            goal_stop_m=0.15,
+            goal_stop_m=MPC_GOAL_STOP_M,
             max_steps=6,
             relocalize=False,
             relocalize_thresh=0.35,
@@ -794,7 +835,9 @@ class DaggerNavigationOracleMixin:
             w_stop_bad=300.0,
         )
 
-    def _simulate_mpc_kinematics(self, sim, mpc_actions, start_xy, start_yaw, goal_xy):
+    def _simulate_mpc_kinematics(
+        self, sim, mpc_actions, start_xy, start_yaw, target_xy
+    ):
         """
         Helper: Simulates the execution of MPC actions to generate
         the final discrete action sequence, handling state updates and stop conditions.
@@ -817,8 +860,8 @@ class DaggerNavigationOracleMixin:
             if len(out_actions) >= NUM_ACTIONS:
                 break
 
-            # Check goal condition BEFORE action
-            if math.hypot(x - goal_xy[0], y - goal_xy[1]) <= 1.0:
+            # Stop at the endpoint of the shared reference trajectory.
+            if math.hypot(x - target_xy[0], y - target_xy[1]) <= MPC_GOAL_STOP_M:
                 break
 
             # Map and Record Action
@@ -834,8 +877,7 @@ class DaggerNavigationOracleMixin:
                 x += step_m * math.cos(th)
                 y += step_m * math.sin(th)
 
-            # Check goal condition AFTER action
-            if math.hypot(x - goal_xy[0], y - goal_xy[1]) <= 1.0:
+            if math.hypot(x - target_xy[0], y - target_xy[1]) <= MPC_GOAL_STOP_M:
                 break
 
         # Pad with STOP if sequence is shorter than NUM_ACTIONS
@@ -843,20 +885,6 @@ class DaggerNavigationOracleMixin:
             out_actions.extend([ACTION_STOP] * (NUM_ACTIONS - len(out_actions)))
 
         return out_actions[:NUM_ACTIONS]
-
-    def _plan_dense_path_pixels(self, sim, start_world_xy, goal_world_xy):
-        start_world = np.array(
-            [start_world_xy[0], start_world_xy[1], 0.0], dtype=np.float32
-        )
-        goal_world = np.array(
-            [goal_world_xy[0], goal_world_xy[1], 0.0], dtype=np.float32
-        )
-        start_px = sim.transform_from_world_to_pixel(start_world)
-        goal_px = sim.transform_from_world_to_pixel(goal_world)
-        raw_path = sim._astar_with_fallback_margin(start_px, goal_px)
-        smooth_path = sim._smooth_path(raw_path)
-        dense_path = sim._densify_path(smooth_path)
-        return dense_path
 
     @staticmethod
     def _round_half_up_float(x):
